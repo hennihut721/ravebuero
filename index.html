@@ -1362,7 +1362,7 @@ function oeffneProjekt(p){
     if (!d.exists || (!istAdmin() && ((d.data() || {}).members || []).indexOf(meineMail()) < 0)) { LS.set('projekt', ''); projektWahl('Du bist nicht mehr Mitglied in „' + (p.name || 'Projekt') + '“.', true); return; }
     projekt = Object.assign({ id:d.id }, d.data()); S.owner = projekt.owner === meineMail(); S.gast = istAdmin() && (projekt.members || []).indexOf(meineMail()) < 0; scheduleRender();
   }, () => { LS.set('projekt', ''); projektWahl('Kein Zugriff mehr auf „' + (p.name || 'Projekt') + '“.', true); }));
-  subscribe(); techSaat(); ferienStart(p.id); locSync(p.id);
+  subscribe(); techSaat(); ferienStart(p.id); locSync(p.id); webHoeren();
   render();
 }
 /* ---------- Location-Zugang: eingeschränkte Freigaben für Location-Betreiber ----------
@@ -1443,6 +1443,7 @@ async function fgLauf(){
   fgHoeren();
   await elSync();
   await crewSync();
+  await webSync();
 }
 /* Einladungen (Mitglieder, Betreiber, Einlass, Mitarbeiter) verwaltet nur der Ersteller des Projekts */
 const darfEinladen = () => !!projekt && (projekt.owner === meineMail() || istAdmin());
@@ -2386,6 +2387,139 @@ function crewBody(e){
   return { pid:projekt.id, emails:(e.crewEmails || []).map(x => String(x).toLowerCase()), event:{ name:e.name || '', date:e.date || '', start:e.start || '', end:e.end || '', venue:e.venue || '' },
     ro:L.map(l => ({ name:l.name || '', start:l.start || '', end:l.end || '', floor:fl(l.floorId), ankunft:l.ankunft || '', da:!!l.da })), nums:nums.map(n => ({ wer:n[0], nr:n[1] })), info:e.crewInfo || '' };
 }
+/* ---------- Psyception-Website: Events freigeben, Helfer-Bewerbungen ----------
+   Freigegebene Events werden als öffentliche Kopie nach website_events/{projekt}_{event} geschrieben (nur Name, Datum, Ort,
+   Kurzinfo, Eintritt, Ticketlink, zugesagtes Line-up) – nie Kosten oder interne Daten. Die Website liest nur diese Kopie.
+   Bewerbungen von der Website landen in helfer_bewerbungen (pid, eids, shifts …) und werden hier pro Event verwaltet. */
+const WEB_PID = 'ravebuero';
+const WEB_COL = 'website_events', BEW_COL = 'helfer_bewerbungen';
+const WEB_ROLLEN = { auf:'Aufbau & Abbau', deko:'Deko-Werkstatt', kasse:'Einlass & Kasse', aware:'Awareness', chill:'Chill-Out & Chai', foto:'Foto & Video', social:'Social Media & Flyer', fahr:'Fahrdienst' };
+const WEB_SCHICHT = { auf:'Aufbau', nacht:'Nacht', ab:'Abbau' };
+const BEW_STATUS = ['neu', 'kontaktiert', 'eingeplant', 'abgesagt'];
+const WEB = { unsub:null, pid:'', laeuft:false, nochmal:false, offen:{} };
+const webAktiv = () => !!projekt && projekt.id === WEB_PID;
+function webHoeren(){
+  if (WEB.unsub) { try { WEB.unsub(); } catch (e) {} WEB.unsub = null; }
+  S.bew = []; S.bewGot = false; WEB.pid = '';
+  if (!webAktiv() || S.gast) return;
+  WEB.pid = projekt.id;
+  try {
+    WEB.unsub = fs.collection(BEW_COL).where('pid', '==', projekt.id).onSnapshot(sn => {
+      S.bew = sn.docs.map(d => Object.assign({ id:d.id }, d.data())); S.bewGot = true; scheduleRender();
+    }, e => { console.warn('Bewerbungen', e); S.bewGot = true; S.bewFehler = (e && e.code) || 'fehler'; scheduleRender(); });
+    UNSUB.push(() => { if (WEB.unsub) { try { WEB.unsub(); } catch (e) {} WEB.unsub = null; } });
+  } catch (e) { console.warn('Bewerbungen', e); }
+}
+const webBewFuer = e => (S.bew || []).filter(b => Array.isArray(b.eids) && b.eids.indexOf(e.id) >= 0);
+const webSt = (b, eid) => ((b.st || {})[eid]) || 'neu';
+const webHttps = u => /^https:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '';
+function webBody(e){
+  const L = S.lineup.filter(l => l.eventId === e.id && l.status === 'zugesagt').sort((a, b) => timeKey(a.start) - timeKey(b.start));
+  return { pid:projekt.id, eid:e.id, name:e.name || '', date:e.date || '', start:e.start || '', end:e.end || '',
+    ort:e.webOrt || e.venue || '', text:e.webText || '', preis:e.webPreis || '', shop:webHttps(e.shopUrl),
+    lineup:L.map(l => l.name || '').filter(Boolean).slice(0, 40), helfer:e.webHelfer !== false };
+}
+const webZeigen = e => !!e.webSichtbar && isDate(e.date) && e.date >= today() && e.status !== 'abgesagt';
+// Öffentliche Kopie auf den Stand der Events bringen: freigegebene schreiben, alles andere entfernen
+async function webSync(){
+  if (!webAktiv() || S.gast || S.ro || !db) return;
+  if (WEB.laeuft) { WEB.nochmal = true; return; }
+  WEB.laeuft = true;
+  try {
+    const pid = projekt.id, soll = {};
+    S.events.filter(webZeigen).forEach(e => { soll[pid + '_' + e.id] = webBody(e); });
+    let ist = {};
+    try { const sn = await fs.collection(WEB_COL).where('pid', '==', pid).get(); sn.docs.forEach(d => { ist[d.id] = d.data(); }); } catch (e) { console.warn('Website', e); WEB.fehler = (e && e.code) || 'fehler'; return; }
+    for (const id of Object.keys(soll)) {
+      const sig = fgHash(JSON.stringify(soll[id]));
+      if (ist[id] && ist[id].sig === sig) continue;
+      try { await fs.collection(WEB_COL).doc(id).set(Object.assign({}, soll[id], { sig, stand:Date.now() })); } catch (e) { console.warn('Website', id, e); WEB.fehler = (e && e.code) || 'fehler'; }
+    }
+    for (const id of Object.keys(ist)) if (!soll[id]) { try { await fs.collection(WEB_COL).doc(id).delete(); } catch (e) { console.warn('Website', id, e); } }
+    WEB.fehler = '';
+  } finally { WEB.laeuft = false; }
+  if (WEB.nochmal) { WEB.nochmal = false; webSync(); }
+}
+function tabWebsite(e){
+  if (!webAktiv()) return '<section class="panel"><div class="panel-h"><h2>Psyception-Website</h2></div><div style="padding:0 14px 14px"><p class="muted" style="margin:0">Die Website ist mit einem anderen Projekt verknüpft. Dieses Projekt hat die ID <strong>' + esc(projekt ? projekt.id : '') + '</strong>. Soll die Website Events aus diesem Projekt zeigen, muss die Verknüpfung umgestellt werden.</p></div></section>';
+  const an = !!e.webSichtbar, sicht = webZeigen(e);
+  const warum = !an ? 'Aus: Das Event erscheint nicht auf der Website.' : sicht ? 'An: Das Event steht auf der Website' + (e.webHelfer !== false ? ', Helfer können sich dafür bewerben.' : '.') : e.status === 'abgesagt' ? 'An, aber das Event ist abgesagt und wird deshalb nicht gezeigt.' : 'An, aber das Datum liegt in der Vergangenheit oder fehlt.';
+  const lu = S.lineup.filter(l => l.eventId === e.id && l.status === 'zugesagt').map(l => l.name).filter(Boolean);
+  let h = '<section class="panel"><div class="panel-h"><h2>Psyception-Website</h2></div><div style="padding:0 14px 14px">' +
+    '<div style="display:flex;gap:12px;align-items:center;margin-bottom:8px"><button class="sw-tg" role="switch" aria-checked="' + an + '" aria-label="Auf der Website zeigen" data-web-sw="' + esc(e.id) + '"' + (S.ro ? ' disabled' : '') + '></button><strong>Auf der Website zeigen</strong></div>' +
+    '<p class="muted small" style="margin:0 0 14px">' + esc(warum) + (WEB.fehler ? ' <span style="color:var(--bad)">Abgleich mit der Website hat nicht geklappt (' + esc(WEB.fehler) + ').</span>' : '') + '</p>' +
+    '<form class="f" id="web-form" novalidate data-web-ev="' + esc(e.id) + '">' +
+    '<label class="small" style="display:grid;gap:4px;margin-bottom:10px">Ort auf der Website<input class="inp" id="web-ort" maxlength="120" value="' + esc(e.webOrt || '') + '" placeholder="' + esc(e.venue || 'z. B. Frankfurt, Club-Location') + '"></label>' +
+    '<label class="small" style="display:grid;gap:4px;margin-bottom:10px">Kurzinfo<textarea class="inp" id="web-text" rows="3" maxlength="600" placeholder="z. B. Zwei Floors, Chill-Out mit Chai, UV-Deko">' + esc(e.webText || '') + '</textarea></label>' +
+    '<label class="small" style="display:grid;gap:4px;margin-bottom:10px">Eintritt<input class="inp" id="web-preis" maxlength="120" value="' + esc(e.webPreis || '') + '" placeholder="z. B. 15 € VVK, 20 € AK"></label>' +
+    '<label class="small" style="display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="web-helfer"' + (e.webHelfer !== false ? ' checked' : '') + '> Helfer für dieses Event suchen</label>' +
+    '<p class="muted small" style="margin:0 0 12px">Line-up kommt automatisch aus den zugesagten Acts' + (lu.length ? ': ' + esc(lu.join(', ')) : ' (noch keine zugesagt)') + '. Ticketlink: ' + (webHttps(e.shopUrl) ? esc(e.shopUrl) : 'noch keiner hinterlegt') + '.</p>' +
+    '<div class="actions"><button class="btn btn-primary btn-sm" type="submit"' + (S.ro ? ' disabled' : '') + '>Website-Infos speichern</button></div></form></div></section>';
+  const B = webBewFuer(e).sort((a, b) => (b.at || 0) - (a.at || 0));
+  const f = S.bewFilter || '';
+  const BF = f ? B.filter(b => webSt(b, e.id) === f) : B;
+  const zaehl = s => B.filter(b => webSt(b, e.id) === s).length;
+  const schichtBelegt = k => B.filter(b => webSt(b, e.id) !== 'abgesagt' && (b.plan || []).indexOf(e.id + ':' + k) >= 0).length;
+  const schichtFrei = k => B.filter(b => webSt(b, e.id) !== 'abgesagt' && (b.shifts || []).indexOf(e.id + ':' + k) >= 0).length;
+  h += '<section class="panel"><div class="panel-h"><h2>Helfer · ' + B.length + '</h2></div><div style="padding:0 14px 14px">';
+  if (S.bewFehler) h += '<p class="small" style="color:var(--bad)">Bewerbungen konnten nicht geladen werden (' + esc(S.bewFehler) + '). Sind die Firestore-Regeln für helfer_bewerbungen eingetragen?</p>';
+  h += '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px">' + Object.keys(WEB_SCHICHT).map(k => { const p = schichtBelegt(k), v = schichtFrei(k); return '<div class="kpi"><div class="k">' + WEB_SCHICHT[k] + '</div><div class="v' + (p ? '' : ' neg') + '">' + p + ' / ' + v + '</div><div class="s">eingeplant / verfügbar</div></div>'; }).join('') + '</div>';
+  h += '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">' + [['', 'Alle', B.length]].concat(BEW_STATUS.map(s => [s, s[0].toUpperCase() + s.slice(1), zaehl(s)])).map(x => '<button class="btn btn-sm' + (f === x[0] ? ' btn-primary' : '') + '" data-bew-filter="' + x[0] + '">' + x[1] + ' · ' + x[2] + '</button>').join('') + '</div>';
+  if (!S.bewGot) h += '<p class="muted">Lade Bewerbungen …</p>';
+  else if (!B.length) h += '<p class="muted" style="margin:0">Noch keine Bewerbungen für dieses Event. ' + (sicht && e.webHelfer !== false ? 'Sie erscheinen hier, sobald sich jemand über die Website meldet.' : 'Schalte das Event auf der Website frei und lass „Helfer suchen“ an.') + '</p>';
+  else if (!BF.length) h += '<p class="muted" style="margin:0">Keine Bewerbung mit diesem Status.</p>';
+  else {
+    const mails = BF.map(b => b.email).filter(Boolean);
+    h += '<p style="margin:0 0 10px"><button class="btn btn-sm" data-bew-mails="' + esc(mails.join('; ')) + '">' + mails.length + ' E-Mails kopieren</button></p>';
+    h += BF.map(b => {
+      const st = webSt(b, e.id), mine = (b.shifts || []).filter(k => k.indexOf(e.id + ':') === 0), plan = b.plan || [];
+      return '<article class="panel" style="box-shadow:none;border:1px solid var(--line);margin:0 0 10px;padding:12px 14px' + (st === 'abgesagt' ? ';opacity:.6' : '') + '">' +
+        '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline"><strong style="font-size:16px">' + esc(b.name || 'Ohne Namen') + '</strong><span class="muted small">beworben ' + (b.at ? fmtDs(isoVon(b.at)) : '') + '</span></div>' +
+        '<div class="small" style="margin:4px 0 8px;word-break:break-all">' + esc(b.email || '') + (b.tel ? ' · ' + esc(b.tel) : '') + '</div>' +
+        '<div class="small" style="margin-bottom:8px"><strong>Bereiche:</strong> ' + esc((b.roles || []).map(r => WEB_ROLLEN[r] || r).join(', ') || '–') + '</div>' +
+        '<div class="small" style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">' + (mine.length ? mine.map(k => { const s = k.split(':')[1]; return '<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-bew-plan="' + esc(b.id) + '" value="' + esc(k) + '"' + (plan.indexOf(k) >= 0 ? ' checked' : '') + (S.ro ? ' disabled' : '') + '> ' + esc(WEB_SCHICHT[s] || s) + '</label>'; }).join('') : '<span class="muted">Keine Schicht angegeben</span>') + '<span class="muted">(Haken = eingeplant)</span></div>' +
+        (b.exp ? '<p class="small muted" style="margin:0 0 8px;white-space:pre-wrap">' + esc(b.exp) + '</p>' : '') +
+        '<div style="display:grid;grid-template-columns:minmax(0,160px) minmax(0,1fr);gap:8px;align-items:start"><select class="inp" data-bew-st="' + esc(b.id) + '" aria-label="Status"' + (S.ro ? ' disabled' : '') + '>' + BEW_STATUS.map(s => '<option' + (s === st ? ' selected' : '') + '>' + s + '</option>').join('') + '</select>' +
+        '<textarea class="inp" rows="1" maxlength="1000" data-bew-notiz="' + esc(b.id) + '" placeholder="Notiz (nur intern)" aria-label="Notiz"' + (S.ro ? ' disabled' : '') + '>' + esc(b.notiz || '') + '</textarea></div>' +
+        '<div style="margin-top:8px"><button class="btn btn-sm" data-bew-del="' + esc(b.id) + '"' + (S.ro ? ' disabled' : '') + '>' + (WEB.offen[b.id] ? 'Wirklich löschen?' : 'Bewerbung löschen') + '</button></div></article>';
+    }).join('');
+  }
+  return h + '</div></section>';
+}
+document.addEventListener('click', async ev => {
+  const t = ev.target.closest && ev.target.closest('[data-web-sw],[data-bew-filter],[data-bew-mails],[data-bew-del]'); if (!t) return;
+  if (t.hasAttribute('data-web-sw')) {
+    const e = S.events.find(x => x.id === t.getAttribute('data-web-sw')); if (!e) return;
+    const an = !e.webSichtbar;
+    if (await save(() => db.doc('events/' + e.id).update({ webSichtbar:an }), an ? 'Steht jetzt auf der Website' : 'Von der Website genommen')) { e.webSichtbar = an; render(); webSync(); }
+  } else if (t.hasAttribute('data-bew-filter')) { S.bewFilter = t.getAttribute('data-bew-filter'); render(); }
+  else if (t.hasAttribute('data-bew-mails')) { toast(await copyText(t.getAttribute('data-bew-mails')) ? 'E-Mails kopiert.' : 'Kopieren hat nicht geklappt.'); }
+  else if (t.hasAttribute('data-bew-del')) {
+    const id = t.getAttribute('data-bew-del');
+    if (!WEB.offen[id]) { WEB.offen[id] = true; render(); setTimeout(() => { delete WEB.offen[id]; render(); }, 4000); return; }
+    delete WEB.offen[id];
+    await save(() => fs.collection(BEW_COL).doc(id).delete(), 'Bewerbung gelöscht');
+  }
+});
+document.addEventListener('change', async ev => {
+  const t = ev.target; if (!t || !t.closest) return;
+  const eid = S.evId;
+  if (t.hasAttribute('data-bew-st')) { const id = t.getAttribute('data-bew-st'); await save(() => fs.collection(BEW_COL).doc(id).update({ ['st.' + eid]:t.value }), 'Status gespeichert'); }
+  else if (t.hasAttribute('data-bew-notiz')) { const id = t.getAttribute('data-bew-notiz'); await save(() => fs.collection(BEW_COL).doc(id).update({ notiz:t.value.trim() }), 'Notiz gespeichert'); }
+  else if (t.hasAttribute('data-bew-plan')) {
+    const id = t.getAttribute('data-bew-plan'), FV = firebase.firestore.FieldValue, b = (S.bew || []).find(x => x.id === id);
+    const upd = { plan:t.checked ? FV.arrayUnion(t.value) : FV.arrayRemove(t.value) };
+    if (t.checked && b && webSt(b, eid) !== 'eingeplant') upd['st.' + eid] = 'eingeplant';
+    await save(() => fs.collection(BEW_COL).doc(id).update(upd), t.checked ? 'Eingeplant' : 'Aus der Schicht genommen');
+  }
+});
+document.addEventListener('submit', async ev => {
+  const f = ev.target; if (!f || f.id !== 'web-form') return;
+  ev.preventDefault();
+  const eid = f.getAttribute('data-web-ev');
+  const upd = { webOrt:$('#web-ort').value.trim(), webText:$('#web-text').value.trim(), webPreis:$('#web-preis').value.trim(), webHelfer:$('#web-helfer').checked };
+  if (await save(() => db.doc('events/' + eid).update(upd), 'Website-Infos gespeichert')) webSync();
+});
 // Kopie für die Mitarbeiter (nur Running Order, Nummern, Infos)
 async function crewSync(){
   if (S.gast) return;
@@ -2779,6 +2913,11 @@ const CONN = { connecting:['Verbinde …','wait'], live:['Live','live'], slow:['
 /* ---------- Was ist neu: Hinweis nach jedem Update, wegklickbar ---------- */
 // Neueste Version zuerst. Bei jedem Update einen Eintrag ergänzen.
 const NEUES = [
+  { v:'2026-12-05w', titel:'Neu: Psyception-Website', punkte:[
+    'Neuer Reiter „Website & Helfer“ in jedem Event',
+    'Mit einem Schalter erscheint das Event auf der Psyception-Website, mit Ort, Kurzinfo, Eintritt, Ticketlink und zugesagtem Line-up',
+    'Helfer-Bewerbungen von der Website landen direkt beim passenden Event: Status, Schichten einplanen, Notizen'
+  ] },
   { v:'2026-11-12a', titel:'Ruhigeres Dashboard', punkte:[
     'Die kleine Hinweis-Leiste oben im Dashboard („In 33 Tagen …“, „Partys diese Woche“ …) ist weg',
     'Im Reiter Events zeigt das nächste Event oben wie gewohnt Countdown, Name, Datum und Location – die Details klappst du mit „Alle Infos“ auf'
@@ -3361,9 +3500,10 @@ function viewEvent(id){
   const nL = S.lineup.filter(l => l.eventId === id).length, nT = S.tasks.filter(t => t.eventId === id && !t.done).length;
   const nF = S.floors.filter(f => f.eventId === id).length;
   if (S.evTab === 'einnahmen' || S.evTab === 'kosten') S.evTab = 'finanzen';
-  const tabs = [['ueberblick', 'Überblick', ''], ['finanzen', 'Finanzen', ''], ['location', 'Location', nF || ''], ['lineup', 'Line-up', nL || ''], ['aufgaben', 'Aufgaben', nT || '']];
+  const nH = webAktiv() ? webBewFuer(e).filter(b => webSt(b, e.id) === 'neu').length : 0;
+  const tabs = [['ueberblick', 'Überblick', ''], ['finanzen', 'Finanzen', ''], ['location', 'Location', nF || ''], ['lineup', 'Line-up', nL || ''], ['aufgaben', 'Aufgaben', nT || ''], ['website', 'Website & Helfer', nH || '']];
   h += '<div class="tabs-wrap"><div class="subtabs" role="tablist">' + tabs.map(t => '<button role="tab" data-act="evtab" data-v="' + t[0] + '" aria-selected="' + (S.evTab === t[0]) + '">' + t[1] + (t[2] !== '' ? '<span class="n">' + t[2] + '</span>' : '') + '</button>').join('') + '</div></div>';
-  const fn = { ueberblick:tabOverview, finanzen:tabFinance, location:tabLocation, lineup:tabLineup, aufgaben:tabTasks }[S.evTab] || tabOverview;
+  const fn = { ueberblick:tabOverview, finanzen:tabFinance, location:tabLocation, lineup:tabLineup, aufgaben:tabTasks, website:tabWebsite }[S.evTab] || tabOverview;
   return h + fn(e, c);
 }
 const kpi = (k, v, s, cls) => '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + (cls || '') + '">' + v + '</div><div class="s">' + s + '</div></div>';
