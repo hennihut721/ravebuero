@@ -1362,7 +1362,7 @@ function oeffneProjekt(p){
     if (!d.exists || (!istAdmin() && ((d.data() || {}).members || []).indexOf(meineMail()) < 0)) { LS.set('projekt', ''); projektWahl('Du bist nicht mehr Mitglied in „' + (p.name || 'Projekt') + '“.', true); return; }
     projekt = Object.assign({ id:d.id }, d.data()); S.owner = projekt.owner === meineMail(); S.gast = istAdmin() && (projekt.members || []).indexOf(meineMail()) < 0; scheduleRender();
   }, () => { LS.set('projekt', ''); projektWahl('Kein Zugriff mehr auf „' + (p.name || 'Projekt') + '“.', true); }));
-  subscribe(); techSaat(); ferienStart(p.id); locSync(p.id); webHoeren();
+  subscribe(); techSaat(); ferienStart(p.id); locSync(p.id); webHoeren(); tixHoeren();
   render();
 }
 /* ---------- Location-Zugang: eingeschränkte Freigaben für Location-Betreiber ----------
@@ -2106,7 +2106,7 @@ function ekStop(){ EK.unsub.forEach(u => { try { u(); } catch (e) {} }); EK.unsu
 // Alle Zahlen des Abends
 function ekZahlen(x, kapE){
   x = x || {};
-  const T = x.tickets || {}, nT = Object.keys(T).length;
+  const T = Object.assign({}, x.tickets || {}, x.eigene || {}), nT = Object.keys(T).length;
   const drin = x.drin || {}, frei = x.frei || {}, G = x.gaeste || [];
   let glGes = 0, glDa = 0;
   G.forEach(g => { glGes += g.n; glDa += (g.namen || []).filter((n, i) => drin[glKey(g.id, i)]).length + Math.min(int(frei[g.id]) || 0, Math.max(0, g.n - (g.namen || []).length)); });
@@ -2250,7 +2250,7 @@ async function ekPruefen(fid, x, roh){
   const code = ekId(roh); if (!code) return;
   if (EK.letzt === code && Date.now() - EK.letztAt < 3000) return;
   EK.letzt = code; EK.letztAt = Date.now();
-  const T = (x && x.tickets) || {}, hat = Object.keys(T).length > 0, t = T[code];
+  const T = Object.assign({}, (x && x.tickets) || {}, (x && x.eigene) || {}), hat = Object.keys(T).length > 0, t = T[code];
   if (hat && !t) { ekSignal(false); ekErgebnis('bad', '✕ Ungültig', 'Nicht in der Ticketliste · ' + code); return; }
   const ref = fs.collection('einlass').doc(fid).collection('scans').doc(code);
   const schon = d => { const s = d.data() || {}; ekSignal(false); ekErgebnis('bad', '✕ Schon drin', 'seit ' + uhr(s.at) + ' Uhr' + (s.wer ? ' · gescannt von ' + s.wer : '')); };
@@ -2421,7 +2421,7 @@ function webBody(e){
   const L = S.lineup.filter(l => l.eventId === e.id && l.status === 'zugesagt').sort((a, b) => timeKey(a.start) - timeKey(b.start));
   return { pid:projekt.id, eid:e.id, name:e.name || '', date:e.date || '', start:e.start || '', end:e.end || '',
     ort:e.webOrt || e.venue || '', text:e.webText || '', preis:e.webPreis || '', shop:webHttps(e.shopUrl),
-    lineup:L.map(l => l.name || '').filter(Boolean).slice(0, 40), helfer:e.webHelfer !== false };
+    lineup:L.map(l => l.name || '').filter(Boolean).slice(0, 40), helfer:e.webHelfer !== false, tickets:tixOeffentlich(e), shopOnline:false };
 }
 const webZeigen = e => !!e.webSichtbar && isDate(e.date) && e.date >= today() && e.status !== 'abgesagt';
 // Öffentliche Kopie auf den Stand der Events bringen: freigegebene schreiben, alles andere entfernen
@@ -2565,6 +2565,165 @@ document.addEventListener('submit', async ev => {
   const eid = f.getAttribute('data-web-ev');
   const upd = { webOrt:$('#web-ort').value.trim(), webText:$('#web-text').value.trim(), webPreis:$('#web-preis').value.trim(), webHelfer:$('#web-helfer').checked };
   if (await save(() => db.doc('events/' + eid).update(upd), 'Website-Infos gespeichert')) webSync();
+});
+/* ---------- Eigene Tickets (Psyception) ----------
+   Ticketarten, Preisstufen, Soli und Gutscheine stehen am Event (tix, codes). Ausgestellte Tickets liegen in tickets/{code}
+   (Code = 16 Ziffern, zufällig – nur wer den Code kennt, kann das Ticket öffnen) und zusätzlich in einlass/{projekt}_{event}.eigene,
+   damit der Scanner sie neben einer importierten Eventim-Liste prüft. */
+const TIX_COL = 'tickets';
+const TICKET_URL = 'https://psyception.netlify.app/ticket.html#';
+const TIX_ART = { normal:'Normales Ticket', stufe:'Preisstufe', soli:'Soli-Ticket' };
+const TIX = { unsub:null, t:0, edit:'', offen:{} };
+function tixHoeren(){
+  if (TIX.unsub) { try { TIX.unsub(); } catch (e) {} TIX.unsub = null; }
+  S.tix = []; S.tixGot = false; S.tixFehler = '';
+  if (!webAktiv() || S.gast) return;
+  try {
+    TIX.unsub = fs.collection(TIX_COL).where('pid', '==', projekt.id).onSnapshot(sn => {
+      S.tix = sn.docs.map(d => Object.assign({ id:d.id }, d.data())); S.tixGot = true; scheduleRender();
+      clearTimeout(TIX.t); TIX.t = setTimeout(() => webSync(), 2500);
+    }, e => { console.warn('Tickets', e); S.tixGot = true; S.tixFehler = (e && e.code) || 'fehler'; scheduleRender(); });
+    UNSUB.push(() => { if (TIX.unsub) { try { TIX.unsub(); } catch (e) {} } TIX.unsub = null; });
+  } catch (e) { console.warn('Tickets', e); }
+}
+const tixCode = () => { const a = new Uint32Array(4); crypto.getRandomValues(a); return Array.from(a, x => String(x % 10000).padStart(4, '0')).join(''); };
+const tixFuer = e => (S.tix || []).filter(t => t.eid === e.id);
+const tixGueltig = e => tixFuer(e).filter(t => t.status !== 'storniert');
+const tixVerkauft = (e, id) => tixGueltig(e).filter(t => t.typ === id).length;
+// Status jeder Ticketart: aktiv, ausverkauft, bald (Verkauf startet später / vorige Stufe läuft), vorbei
+function tixStatus(e){
+  const T = (e.tix || []).filter(t => !t.aus), heute = today(), out = {};
+  let stufeOffen = false;
+  T.forEach(t => {
+    const v = tixVerkauft(e, t.id), k = int(t.k) > 0 ? int(t.k) : 0, voll = k > 0 && v >= k;
+    let st = voll ? 'ausverkauft' : (t.bis && t.bis < heute) ? 'vorbei' : (t.ab && t.ab > heute) ? 'bald' : 'aktiv';
+    if (t.typ === 'stufe' && st === 'aktiv') { if (stufeOffen) st = 'bald'; else stufeOffen = true; }
+    out[t.id] = { st, v, k };
+  });
+  return out;
+}
+const TIX_ST = { aktiv:['Im Verkauf', 'var(--good)'], ausverkauft:['Ausverkauft', 'var(--bad)'], bald:['Noch nicht im Verkauf', 'var(--muted, #888)'], vorbei:['Verkauf beendet', 'var(--muted, #888)'] };
+// Öffentliche Angaben für die Website (ohne Gutscheine, ohne Käuferdaten)
+function tixOeffentlich(e){
+  const st = tixStatus(e);
+  return (e.tix || []).filter(t => !t.aus).map(t => ({ n:String(t.n || '').slice(0, 60), p:num(t.p) || 0, typ:t.typ || 'normal', st:(st[t.id] || {}).st || 'aktiv', ab:t.ab || '', bis:t.bis || '' })).slice(0, 12);
+}
+const tixLink = c => TICKET_URL + c;
+function tixText(t){ return 'Hi ' + (t.name || '') + '! Hier ist dein Ticket für „' + ((t.event || {}).name || 'Psyception') + '“ am ' + fmtD((t.event || {}).date) + ': ' + tixLink(t.code) + ' – zeig den QR-Code einfach am Einlass vor.'; }
+function tabTickets(e){
+  if (!webAktiv()) return '<section class="panel"><div class="panel-h"><h2>Tickets</h2></div><div style="padding:0 14px 14px"><p class="muted" style="margin:0">Eigene Tickets sind mit dem Psyception-Projekt verknüpft. Dieses Projekt hat die ID <strong>' + esc(projekt ? projekt.id : '') + '</strong>.</p></div></section>';
+  const T = e.tix || [], st = tixStatus(e), G = tixGueltig(e), gast = G.filter(t => t.art === 'gast'), kauf = G.filter(t => t.art !== 'gast');
+  const einn = kauf.reduce((s, t) => s + (num(t.preis) || 0), 0);
+  let h = '<div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:16px">' +
+    kpi('Verkauft', kauf.length, 'eigene Tickets') + kpi('Gästeliste', gast.length, 'ausgestellt') + kpi('Einnahmen', eur(einn), 'eigene Tickets') + kpi('Storniert', tixFuer(e).length - G.length, 'Tickets') + '</div>';
+  if (S.tixFehler) h += '<p class="small" style="color:var(--bad)">Tickets konnten nicht geladen werden (' + esc(S.tixFehler) + '). Sind die Firestore-Regeln für tickets eingetragen?</p>';
+  // Ticketarten
+  const ed = T.find(t => t.id === TIX.edit) || null;
+  h += '<section class="panel"><div class="panel-h"><h2>Ticketarten</h2></div><div style="padding:0 14px 14px">' +
+    '<p class="muted small" style="margin:0 0 10px">Preisstufen werden der Reihe nach verkauft: Die nächste startet, wenn die vorige ausverkauft oder abgelaufen ist. Beim Soli-Ticket ist der Preis der Mindestbetrag.</p>';
+  h += T.length ? T.map((t, i) => { const s = st[t.id] || { st:'aktiv', v:0, k:0 }, sl = TIX_ST[s.st] || TIX_ST.aktiv;
+    return '<div style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;padding:10px 0;border-top:1px solid var(--line);align-items:center">' +
+      '<div><strong>' + esc(t.n) + '</strong> <span class="num">' + (t.typ === 'soli' ? 'ab ' : '') + eur(t.p) + '</span><div class="small muted">' + esc(TIX_ART[t.typ] || 'Ticket') + ' · ' + s.v + (s.k ? ' / ' + s.k : '') + ' verkauft' + (t.ab ? ' · ab ' + fmtDs(t.ab) : '') + (t.bis ? ' · bis ' + fmtDs(t.bis) : '') + ' · <span style="color:' + (t.aus ? 'var(--muted,#888)' : sl[1]) + '">' + (t.aus ? 'Ausgeblendet' : sl[0]) + '</span></div></div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap">' + (i > 0 ? '<button class="btn btn-sm" data-tix-hoch="' + esc(t.id) + '" aria-label="Nach oben">↑</button>' : '') + '<button class="btn btn-sm" data-tix-edit="' + esc(t.id) + '">Bearbeiten</button><button class="btn btn-sm" data-tix-aus="' + esc(t.id) + '">' + (t.aus ? 'Einblenden' : 'Ausblenden') + '</button>' + (s.v ? '' : '<button class="btn btn-sm" data-tix-del="' + esc(t.id) + '">' + (TIX.offen['t' + t.id] ? 'Wirklich löschen?' : 'Löschen') + '</button>') + '</div></div>'; }).join('') : '<p class="muted" style="margin:0 0 8px">Noch keine Ticketarten. Leg zum Beispiel „Early Bird“, „VVK 1“ und „VVK 2“ als Preisstufen an.</p>';
+  const sel = v => (ed ? (ed.typ || 'normal') : 'stufe') === v ? ' selected' : '';
+  h += '<form id="tix-form" data-ev="' + esc(e.id) + '" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">' +
+    '<label class="small" style="display:grid;gap:4px">Name<input class="inp" id="tf-n" maxlength="60" required value="' + esc(ed ? ed.n : '') + '" placeholder="z. B. Early Bird"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Art<select class="inp" id="tf-typ"><option value="stufe"' + sel('stufe') + '>Preisstufe</option><option value="normal"' + sel('normal') + '>Normales Ticket</option><option value="soli"' + sel('soli') + '>Soli-Ticket</option></select></label>' +
+    '<label class="small" style="display:grid;gap:4px">Preis in €<input class="inp" id="tf-p" inputmode="decimal" required value="' + esc(ed ? String(ed.p).replace('.', ',') : '') + '" placeholder="15"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Kontingent<input class="inp" id="tf-k" inputmode="numeric" value="' + esc(ed && ed.k ? ed.k : '') + '" placeholder="leer = unbegrenzt"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Verkauf ab<input class="inp" id="tf-ab" type="date" value="' + esc(ed ? ed.ab || '' : '') + '"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Verkauf bis<input class="inp" id="tf-bis" type="date" value="' + esc(ed ? ed.bis || '' : '') + '"></label>' +
+    '<div style="grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary btn-sm" type="submit"' + (S.ro ? ' disabled' : '') + '>' + (ed ? 'Änderung speichern' : 'Ticketart anlegen') + '</button>' + (ed ? '<button class="btn btn-sm" type="button" data-tix-abbr="1">Abbrechen</button>' : '') + '</div></form></div></section>';
+  // Gutscheincodes
+  const C = e.codes || [];
+  const genutzt = c => tixFuer(e).filter(t => t.status !== 'storniert' && String(t.gutschein || '').toUpperCase() === c).length;
+  h += '<section class="panel"><div class="panel-h"><h2>Gutscheincodes</h2></div><div style="padding:0 14px 14px">' +
+    '<p class="muted small" style="margin:0 0 10px">Codes sind nur für euch sichtbar. Eingelöst werden sie im Online-Shop, sobald der Kauf über die Website freigeschaltet ist.</p>' +
+    (C.length ? C.map(c => '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line);align-items:center"><span><strong style="font-family:var(--f-mono)">' + esc(c.c) + '</strong> · ' + (c.art === 'prozent' ? int(c.w) + ' %' : eur(c.w)) + ' Rabatt · ' + genutzt(c.c) + (int(c.max) ? ' / ' + int(c.max) : '') + ' eingelöst</span><button class="btn btn-sm" data-gs-del="' + esc(c.c) + '">' + (TIX.offen['g' + c.c] ? 'Wirklich löschen?' : 'Löschen') + '</button></div>').join('') : '<p class="muted" style="margin:0 0 8px">Noch keine Codes.</p>') +
+    '<form id="gs-form" data-ev="' + esc(e.id) + '" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:10px;padding-top:12px;border-top:1px solid var(--line)">' +
+    '<label class="small" style="display:grid;gap:4px">Code<input class="inp" id="gs-c" maxlength="30" required placeholder="CREW2027" style="text-transform:uppercase"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Rabatt<input class="inp" id="gs-w" inputmode="decimal" required placeholder="20"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Einheit<select class="inp" id="gs-a"><option value="prozent">Prozent</option><option value="betrag">Euro pro Ticket</option></select></label>' +
+    '<label class="small" style="display:grid;gap:4px">Wie oft einlösbar<input class="inp" id="gs-max" inputmode="numeric" placeholder="leer = unbegrenzt"></label>' +
+    '<div style="grid-column:1/-1"><button class="btn btn-primary btn-sm" type="submit"' + (S.ro ? ' disabled' : '') + '>Code anlegen</button></div></form></div></section>';
+  // Gästeliste-Tickets
+  const L = tixFuer(e).slice().sort((a, b) => (b.at || 0) - (a.at || 0));
+  h += '<section class="panel"><div class="panel-h"><h2>Tickets ausstellen · ' + L.length + '</h2></div><div style="padding:0 14px 14px">' +
+    '<p class="muted small" style="margin:0 0 10px">Für Gästeliste, Helfer, Artists oder Freunde: Jedes Ticket bekommt einen eigenen QR-Code, den ihr per Link verschickt. Der Einlass-Scanner erkennt es automatisch.</p>' +
+    '<form id="ga-form" data-ev="' + esc(e.id) + '" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">' +
+    '<label class="small" style="display:grid;gap:4px">Name<input class="inp" id="ga-n" maxlength="80" required></label>' +
+    '<label class="small" style="display:grid;gap:4px">E-Mail (optional)<input class="inp" id="ga-m" type="email" maxlength="200"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Handy (optional)<input class="inp" id="ga-t" type="tel" maxlength="40"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Bezeichnung<input class="inp" id="ga-k" maxlength="40" value="Gästeliste"></label>' +
+    '<label class="small" style="display:grid;gap:4px">Anzahl<input class="inp" id="ga-z" inputmode="numeric" value="1"></label>' +
+    '<div style="grid-column:1/-1"><button class="btn btn-primary btn-sm" type="submit"' + (S.ro ? ' disabled' : '') + '>Ticket ausstellen</button></div></form>';
+  if (!S.tixGot) h += '<p class="muted">Lade Tickets …</p>';
+  else h += L.map(t => { const storn = t.status === 'storniert', wa = t.tel ? 'https://wa.me/' + waNr(t.tel) + '?text=' + encodeURIComponent(tixText(t)) : '';
+    return '<div style="border-top:1px solid var(--line);padding:10px 0;display:grid;gap:4px' + (storn ? ';opacity:.55' : '') + '">' +
+      '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><strong>' + esc(t.name || 'Ohne Namen') + '</strong><span class="small muted">' + esc(t.typName || '') + (t.art === 'gast' ? '' : ' · ' + eur(t.preis)) + (storn ? ' · storniert' : '') + '</span></div>' +
+      '<div class="small" style="font-family:var(--f-mono)">' + esc(String(t.code).replace(/(\d{4})(?=\d)/g, '$1 ')) + '</div>' +
+      (storn ? '' : '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px"><button class="btn btn-sm" data-tix-copy="' + esc(tixText(t)) + '">Link kopieren</button>' +
+        (wa ? '<a class="btn btn-sm" href="' + esc(wa) + '" target="_blank" rel="noopener">WhatsApp</a>' : '') +
+        (t.email ? '<a class="btn btn-sm" href="mailto:' + encodeURIComponent(t.email) + '?subject=' + encodeURIComponent('Dein Ticket: ' + ((t.event || {}).name || 'Psyception')) + '&body=' + encodeURIComponent(tixText(t)) + '">E-Mail</a>' : '') +
+        '<a class="btn btn-sm" href="' + esc(tixLink(t.code)) + '" target="_blank" rel="noopener">Ansehen</a>' +
+        '<button class="btn btn-sm" data-tix-storno="' + esc(t.id) + '"' + (S.ro ? ' disabled' : '') + '>' + (TIX.offen['s' + t.id] ? 'Wirklich stornieren?' : 'Stornieren') + '</button></div>') + '</div>'; }).join('');
+  return h + '</div></section>';
+}
+const tixEinlassRef = e => fs.collection('einlass').doc(projekt.id + '_' + e.id);
+const tixEinlassBasis = e => ({ pid:projekt.id, emails:(e.einlassEmails || []).map(q => String(q).toLowerCase()) });
+async function tixAusstellen(e, d){
+  const b = fs.batch(), eig = {}, ev = { name:e.name || '', date:e.date || '', start:e.start || '', ort:e.webOrt || e.venue || '' };
+  for (let i = 0; i < d.z; i++) {
+    const code = tixCode();
+    b.set(fs.collection(TIX_COL).doc(code), { pid:projekt.id, eid:e.id, code, typ:'gast', typName:d.k, preis:0, name:d.n + (d.z > 1 ? ' (' + (i + 1) + '/' + d.z + ')' : ''), email:d.m, tel:d.t, art:'gast', status:'gueltig', at:Date.now() + i, von:meineMail(), event:ev });
+    eig[code] = [(d.k + ' · ' + d.n).slice(0, 60), 0];
+  }
+  b.set(tixEinlassRef(e), Object.assign(tixEinlassBasis(e), { eigene:eig }), { merge:true });
+  return save(() => b.commit(), d.z > 1 ? d.z + ' Tickets ausgestellt' : 'Ticket ausgestellt');
+}
+async function tixEventSet(e, upd, ok){ if (await save(() => db.doc('events/' + e.id).update(upd), ok)) { Object.assign(e, upd); render(); webSync(); return true; } return false; }
+document.addEventListener('submit', async ev => {
+  const f = ev.target; if (!f || !['tix-form', 'gs-form', 'ga-form'].includes(f.id)) return;
+  ev.preventDefault();
+  const e = S.events.find(x => x.id === f.getAttribute('data-ev')); if (!e) return;
+  if (f.id === 'tix-form') {
+    const n = $('#tf-n').value.trim(), p = num(String($('#tf-p').value).replace(',', '.')), k = int($('#tf-k').value) || 0, ab = $('#tf-ab').value, bis = $('#tf-bis').value;
+    if (!n || !(p >= 0)) { toast('Bitte Name und Preis angeben.'); return; }
+    if (ab && bis && bis < ab) { toast('„Verkauf bis“ liegt vor „Verkauf ab“.'); return; }
+    const T = (e.tix || []).map(t => Object.assign({}, t)), neu = { n, p:Math.round(p * 100) / 100, k, typ:$('#tf-typ').value, ab, bis };
+    const i = T.findIndex(t => t.id === TIX.edit);
+    if (i >= 0) T[i] = Object.assign(T[i], neu); else T.push(Object.assign({ id:newId('tt') }, neu));
+    if (await tixEventSet(e, { tix:T }, i >= 0 ? 'Ticketart gespeichert' : 'Ticketart angelegt')) TIX.edit = '';
+  } else if (f.id === 'gs-form') {
+    const c = $('#gs-c').value.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''), w = num(String($('#gs-w').value).replace(',', '.')), a = $('#gs-a').value, mx = int($('#gs-max').value) || 0;
+    if (!c || !(w > 0) || (a === 'prozent' && w > 100)) { toast('Bitte Code und einen gültigen Rabatt angeben.'); return; }
+    if ((e.codes || []).some(x => x.c === c)) { toast('Diesen Code gibt es schon.'); return; }
+    await tixEventSet(e, { codes:(e.codes || []).concat([{ c, w:Math.round(w * 100) / 100, art:a, max:mx }]) }, 'Code angelegt');
+  } else {
+    const n = $('#ga-n').value.trim(), m = $('#ga-m').value.trim(), t = $('#ga-t').value.trim(), k = $('#ga-k').value.trim() || 'Gästeliste', z = Math.min(20, Math.max(1, int($('#ga-z').value) || 1));
+    if (!n) { toast('Bitte einen Namen angeben.'); return; }
+    if (m && !okMail(m)) { toast('Das sieht nicht wie eine E-Mail-Adresse aus.'); return; }
+    if (await tixAusstellen(e, { n, m, t, k, z })) f.reset();
+  }
+});
+document.addEventListener('click', async ev => {
+  const b = ev.target.closest && ev.target.closest('[data-tix-edit],[data-tix-abbr],[data-tix-hoch],[data-tix-aus],[data-tix-del],[data-gs-del],[data-tix-copy],[data-tix-storno]'); if (!b) return;
+  const e = S.events.find(x => x.id === S.evId); if (!e) return;
+  const zweimal = (k, fn) => { if (!TIX.offen[k]) { TIX.offen[k] = true; render(); setTimeout(() => { delete TIX.offen[k]; render(); }, 4000); return; } delete TIX.offen[k]; fn(); };
+  const T = (e.tix || []).map(t => Object.assign({}, t));
+  if (b.hasAttribute('data-tix-edit')) { TIX.edit = b.getAttribute('data-tix-edit'); render(); const n = $('#tf-n'); if (n) { n.scrollIntoView({ block:'center' }); n.focus(); } }
+  else if (b.hasAttribute('data-tix-abbr')) { TIX.edit = ''; render(); }
+  else if (b.hasAttribute('data-tix-hoch')) { const i = T.findIndex(t => t.id === b.getAttribute('data-tix-hoch')); if (i > 0) { [T[i - 1], T[i]] = [T[i], T[i - 1]]; tixEventSet(e, { tix:T }); } }
+  else if (b.hasAttribute('data-tix-aus')) { const t = T.find(x => x.id === b.getAttribute('data-tix-aus')); if (t) { t.aus = !t.aus; tixEventSet(e, { tix:T }, t.aus ? 'Ausgeblendet' : 'Eingeblendet'); } }
+  else if (b.hasAttribute('data-tix-del')) { const id = b.getAttribute('data-tix-del'); zweimal('t' + id, () => tixEventSet(e, { tix:T.filter(t => t.id !== id) }, 'Ticketart gelöscht')); }
+  else if (b.hasAttribute('data-gs-del')) { const c = b.getAttribute('data-gs-del'); zweimal('g' + c, () => tixEventSet(e, { codes:(e.codes || []).filter(x => x.c !== c) }, 'Code gelöscht')); }
+  else if (b.hasAttribute('data-tix-copy')) toast(await copyText(b.getAttribute('data-tix-copy')) ? 'Text mit Ticket-Link kopiert.' : 'Kopieren hat nicht geklappt.');
+  else if (b.hasAttribute('data-tix-storno')) { const id = b.getAttribute('data-tix-storno'); zweimal('s' + id, () => save(async () => {
+      const FV = firebase.firestore.FieldValue, bt = fs.batch();
+      bt.update(fs.collection(TIX_COL).doc(id), { status:'storniert', storniertAm:Date.now(), storniertVon:meineMail() });
+      bt.set(tixEinlassRef(e), Object.assign(tixEinlassBasis(e), { eigene:{ [id]:FV.delete() } }), { merge:true });
+      await bt.commit();
+    }, 'Ticket storniert')); }
 });
 // Kopie für die Mitarbeiter (nur Running Order, Nummern, Infos)
 async function crewSync(){
@@ -2959,6 +3118,12 @@ const CONN = { connecting:['Verbinde …','wait'], live:['Live','live'], slow:['
 /* ---------- Was ist neu: Hinweis nach jedem Update, wegklickbar ---------- */
 // Neueste Version zuerst. Bei jedem Update einen Eintrag ergänzen.
 const NEUES = [
+  { v:'2026-12-05t', titel:'Neu: Eigene Tickets', punkte:[
+    'Neuer Reiter „Tickets“ in jedem Event: Ticketarten mit Preisstufen, Kontingent und Verkaufszeitraum, Soli-Ticket',
+    'Gutscheincodes mit Rabatt in Prozent oder Euro',
+    'Gästeliste-Tickets mit eigenem QR-Code ausstellen und per Link, WhatsApp oder E-Mail verschicken',
+    'Der Einlass-Scanner erkennt eure eigenen Tickets – auch neben einer importierten Eventim-Liste'
+  ] },
   { v:'2026-12-05p', titel:'Neu: Helfer-Pool', punkte:[
     'Leute aus dem Helfer-Pool der Website stehen bei jedem Event unter „Website & Helfer“',
     'Alle mit einem Klick per E-Mail benachrichtigen oder den Text für eure WhatsApp-Gruppe kopieren',
@@ -3552,9 +3717,9 @@ function viewEvent(id){
   const nF = S.floors.filter(f => f.eventId === id).length;
   if (S.evTab === 'einnahmen' || S.evTab === 'kosten') S.evTab = 'finanzen';
   const nH = webAktiv() ? webBewFuer(e).filter(b => webSt(b, e.id) === 'neu').length : 0;
-  const tabs = [['ueberblick', 'Überblick', ''], ['finanzen', 'Finanzen', ''], ['location', 'Location', nF || ''], ['lineup', 'Line-up', nL || ''], ['aufgaben', 'Aufgaben', nT || ''], ['website', 'Website & Helfer', nH || '']];
+  const tabs = [['ueberblick', 'Überblick', ''], ['finanzen', 'Finanzen', ''], ['location', 'Location', nF || ''], ['lineup', 'Line-up', nL || ''], ['aufgaben', 'Aufgaben', nT || ''], ['tickets', 'Tickets', webAktiv() ? (tixGueltig(e).length || '') : ''], ['website', 'Website & Helfer', nH || '']];
   h += '<div class="tabs-wrap"><div class="subtabs" role="tablist">' + tabs.map(t => '<button role="tab" data-act="evtab" data-v="' + t[0] + '" aria-selected="' + (S.evTab === t[0]) + '">' + t[1] + (t[2] !== '' ? '<span class="n">' + t[2] + '</span>' : '') + '</button>').join('') + '</div></div>';
-  const fn = { ueberblick:tabOverview, finanzen:tabFinance, location:tabLocation, lineup:tabLineup, aufgaben:tabTasks, website:tabWebsite }[S.evTab] || tabOverview;
+  const fn = { ueberblick:tabOverview, finanzen:tabFinance, location:tabLocation, lineup:tabLineup, aufgaben:tabTasks, tickets:tabTickets, website:tabWebsite }[S.evTab] || tabOverview;
   return h + fn(e, c);
 }
 const kpi = (k, v, s, cls) => '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + (cls || '') + '">' + v + '</div><div class="s">' + s + '</div></div>';
