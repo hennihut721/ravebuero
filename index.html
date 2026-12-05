@@ -2393,8 +2393,8 @@ function crewBody(e){
    Bewerbungen von der Website landen in helfer_bewerbungen (pid, eids, shifts …) und werden hier pro Event verwaltet. */
 const WEB_PID = 'ravebuero';
 const WEB_COL = 'website_events', BEW_COL = 'helfer_bewerbungen';
-const WEB_ROLLEN = { auf:'Aufbau & Abbau', deko:'Deko-Werkstatt', kasse:'Einlass & Kasse', aware:'Awareness', chill:'Chill-Out & Chai', foto:'Foto & Video', social:'Social Media & Flyer', fahr:'Fahrdienst' };
-const WEB_SCHICHT = { auf:'Aufbau', nacht:'Nacht', ab:'Abbau' };
+const WEB_ROLLEN = { deko:'Deko-Werkstatt', social:'Social Media & Flyer', auf:'Aufbau', fahr:'Fahrdienst', kasse:'Einlass & Kasse', aware:'Awareness', chill:'Chill-Out & Chai', foto:'Foto & Video', ab:'Abbau & Aufräumen' };
+const WEB_SCHICHT = { vor:'Vorbereitung', auf:'Aufbau', nacht:'Party-Nacht', ab:'Abbau' };
 const BEW_STATUS = ['neu', 'kontaktiert', 'eingeplant', 'abgesagt'];
 const WEB = { unsub:null, pid:'', laeuft:false, nochmal:false, offen:{} };
 const webAktiv = () => !!projekt && projekt.id === WEB_PID;
@@ -2463,7 +2463,7 @@ function tabWebsite(e){
   const schichtFrei = k => B.filter(b => webSt(b, e.id) !== 'abgesagt' && (b.shifts || []).indexOf(e.id + ':' + k) >= 0).length;
   h += '<section class="panel"><div class="panel-h"><h2>Helfer · ' + B.length + '</h2></div><div style="padding:0 14px 14px">';
   if (S.bewFehler) h += '<p class="small" style="color:var(--bad)">Bewerbungen konnten nicht geladen werden (' + esc(S.bewFehler) + '). Sind die Firestore-Regeln für helfer_bewerbungen eingetragen?</p>';
-  h += '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px">' + Object.keys(WEB_SCHICHT).map(k => { const p = schichtBelegt(k), v = schichtFrei(k); return '<div class="kpi"><div class="k">' + WEB_SCHICHT[k] + '</div><div class="v' + (p ? '' : ' neg') + '">' + p + ' / ' + v + '</div><div class="s">eingeplant / verfügbar</div></div>'; }).join('') + '</div>';
+  h += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:12px">' + Object.keys(WEB_SCHICHT).map(k => { const p = schichtBelegt(k), v = schichtFrei(k); return '<div class="kpi"><div class="k">' + WEB_SCHICHT[k] + '</div><div class="v' + (p ? '' : ' neg') + '">' + p + ' / ' + v + '</div><div class="s">eingeplant / verfügbar</div></div>'; }).join('') + '</div>';
   h += '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">' + [['', 'Alle', B.length]].concat(BEW_STATUS.map(s => [s, s[0].toUpperCase() + s.slice(1), zaehl(s)])).map(x => '<button class="btn btn-sm' + (f === x[0] ? ' btn-primary' : '') + '" data-bew-filter="' + x[0] + '">' + x[1] + ' · ' + x[2] + '</button>').join('') + '</div>';
   if (!S.bewGot) h += '<p class="muted">Lade Bewerbungen …</p>';
   else if (!B.length) h += '<p class="muted" style="margin:0">Noch keine Bewerbungen für dieses Event. ' + (sicht && e.webHelfer !== false ? 'Sie erscheinen hier, sobald sich jemand über die Website meldet.' : 'Schalte das Event auf der Website frei und lass „Helfer suchen“ an.') + '</p>';
